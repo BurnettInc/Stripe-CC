@@ -1328,11 +1328,16 @@ export async function backfillMerchantInvoices(
 export async function syncMerchantInvoices(
   db: Database,
   merchantId: number,
-  opts: { includeInactive?: boolean; livemode?: number } = {}
+  opts: { includeInactive?: boolean; livemode?: number; retryDisconnected?: boolean } = {}
 ): Promise<{ inserted: number; synced: boolean; reason?: string }> {
   const livemode = opts.livemode === 0 ? 0 : 1;
   try {
-    if (isMerchantDisconnected(db, merchantId)) {
+    // `retryDisconnected` is the scheduler's false-disconnect self-heal: a
+    // merchant whose live token was refreshed in the last day is retried so a
+    // stale `disconnected` flag (2026-11-29) can be cleared by a real pull
+    // instead of keeping the merchant dark forever. Every other caller keeps
+    // the guard: a deauthorized account is never re-fetched.
+    if (!opts.retryDisconnected && isMerchantDisconnected(db, merchantId)) {
       console.log(`[oauth-app] invoice sync skipped for merchant ${merchantId} — stripe account disconnected/deauthorized`);
       return { inserted: 0, synced: false, reason: "disconnected" };
     }

@@ -1,9 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
-import { ensureDefaultMerchant, resolveMerchant } from "../db";
+import { ensureDefaultMerchant, getMerchantById, resolveMerchant } from "../db";
 import { recordFunnelEvent } from "../funnel";
 import { saveStripeConnection, getStripeConnectionFor, getStripeConnection, clearStripeConnection } from "../middleware/auth";
-import { readCookie } from "../middleware/session";
+import { getSessionMerchantId, readCookie } from "../middleware/session";
 import { notifyOwnerStripeConnect } from "../pipeline/owner-notify";
 import Stripe from "stripe";
 
@@ -250,7 +250,15 @@ export async function handleStripeConnect(db: Database, req: Request): Promise<R
   }
 
   const stripe = new Stripe(secretKey);
-  const merchant = resolveMerchant(db);
+  // Bind the connect attempt to the signed-in merchant. resolveMerchant() picks
+  // "the most recently updated connection", which is the right fallback for an
+  // anonymous visitor but wrong for a signed-in dashboard: on 2026-11-29 a
+  // single stale account id plus that resolution order made each retry act on
+  // a DIFFERENT merchant, clearing one connection per click until the whole
+  // table was disconnected. A signed-in request may only ever touch its own
+  // merchant.
+  const sessionMerchantId = getSessionMerchantId(db, req);
+  const merchant = sessionMerchantId ? getMerchantById(db, sessionMerchantId) : resolveMerchant(db);
   const merchantId = merchant?.id ?? 1;
   // Funnel: a visitor starting Stripe onboarding reached the connect hop (the
   // install CTA carries ?cc_vid=<visitor_id>; recorded idempotently per merchant).
@@ -329,9 +337,11 @@ export function handleConnectFailure(
   console.error(`[oauth] Failed to create account/account link (type=${type} code=${code ?? "none"}): ${message}`);
 
   if (accountId && isStoredConnectionUnusableError(err)) {
-    clearStripeConnection(db, merchantId);
+    const cleared = clearStripeConnection(db, merchantId);
     console.error(
-      `[oauth] Stored Stripe account ${accountId} (merchant ${merchantId}) has no valid connection to the platform — cleared; sending to reconnect`,
+      cleared
+        ? `[oauth] Stored Stripe account ${accountId} (merchant ${merchantId}) has no valid connection to the platform — cleared; sending to reconnect`
+        : `[oauth] Stored Stripe account ${accountId} (merchant ${merchantId}) has no valid connection to the platform — kept, its credentials live in oauth_tokens; sending to reconnect`,
     );
     return new Response(null, {
       status: 302,
@@ -432,9 +442,11 @@ export async function handleStripeOAuthCallback(db: Database, req: Request): Pro
     // send the merchant to a clean reconnect state instead of the raw error.
     if (accountId && isStoredConnectionUnusableError(err)) {
       const m = resolveMerchant(db, accountId);
-      if (m) clearStripeConnection(db, m.id);
+      const cleared = m ? clearStripeConnection(db, m.id) : false;
       console.error(
-        `[oauth] Stored Stripe account ${accountId} invalid during callback (${message}) — cleared; sending to reconnect`,
+        cleared
+          ? `[oauth] Stored Stripe account ${accountId} invalid during callback (${message}) — cleared; sending to reconnect`
+          : `[oauth] Stored Stripe account ${accountId} invalid during callback (${message}) — kept, its credentials live in oauth_tokens; sending to reconnect`,
       );
       return new Response(null, {
         status: 302,
