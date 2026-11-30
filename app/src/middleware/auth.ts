@@ -178,9 +178,33 @@ export function getStripeKey(db: Database, merchantId: number, livemode = 1): st
  * the merchant until a successful reconnect clears it (see the OAuth
  * callback). Idempotent: a merchant with no connection rows is a no-op.
  */
-export function clearStripeConnection(db: Database, merchantId: number): void {
+export function clearStripeConnection(db: Database, merchantId: number): boolean {
+  // NEVER wipe a marketplace-installed merchant's connection here.
+  //
+  // Since migration 014 the authoritative token pair for a marketplace install
+  // lives in oauth_tokens; the stripe_connections row is a legacy mirror. The
+  // invoice-sync pass, however, used to require that mirror row to select a
+  // merchant at all — so deleting it silently stopped the watcher, the sync
+  // pass and the escalation pass for a merchant whose tokens were perfectly
+  // good. That is exactly what happened on 2026-11-29: one stale web-connect
+  // account id (merchant 1, created 2026-08-11 under an older key) failed an
+  // account-link create, the failure path cleared the connection, and every
+  // retry resolved a different merchant (resolveMerchant picks the most
+  // recently updated connection) and cleared that one too — every merchant
+  // disconnected=1, the whole mirror empty, the paying merchant dark for five
+  // days. A connection we do not own is not a connection we may delete.
+  const installed = db
+    .query("SELECT 1 FROM oauth_tokens WHERE merchant_id = ? LIMIT 1")
+    .get(merchantId);
+  if (installed) {
+    console.error(
+      `[auth] Refusing to clear merchant ${merchantId}'s connection: its credentials live in oauth_tokens (marketplace install) — the legacy stripe_connections mirror is not authoritative`
+    );
+    return false;
+  }
   db.run("DELETE FROM stripe_connections WHERE merchant_id = ?", [merchantId]);
   db.run("UPDATE merchants SET disconnected=1 WHERE id=?", [merchantId]);
+  return true;
 }
 
 /**

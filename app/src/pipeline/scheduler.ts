@@ -148,7 +148,7 @@ export interface SchedulerDeps {
   syncInvoices?: (
     db: Database,
     merchantId: number,
-    opts?: { livemode?: number },
+    opts?: { livemode?: number; retryDisconnected?: boolean },
   ) => Promise<{ inserted: number; synced: boolean; reason?: string }>;
 }
 
@@ -387,6 +387,9 @@ export interface InvoiceSyncPassResult {
   hostedLinksRepaired: number;
   blocked: { standardLimit: number; stopped: number; paced: number };
   disconnected: string[];
+  /** Merchants whose stale `disconnected` flag was cleared because a real pull
+   *  succeeded with their stored live token (false-disconnect self-heal). */
+  reconnected: string[];
   errors: string[];
 }
 
@@ -410,7 +413,7 @@ export interface InvoiceSyncPassResult {
 export async function runInvoiceSyncPass(db: Database, deps: SchedulerDeps = {}): Promise<InvoiceSyncPassResult> {
   const log = deps.log ?? console.log;
   const now = deps.now?.() ?? new Date();
-  const syncInvoices = deps.syncInvoices ?? ((db: Database, merchantId: number, opts?: { livemode?: number }) =>
+  const syncInvoices = deps.syncInvoices ?? ((db: Database, merchantId: number, opts?: { livemode?: number; retryDisconnected?: boolean }) =>
     // The periodic sync MUST include inactive statuses: void / uncollectible
     // invoices in Stripe carry no webhook (only payment_failed/overdue do),
     // so the ONLY way to detect a void/uncollectible transition after a
@@ -426,25 +429,57 @@ export async function runInvoiceSyncPass(db: Database, deps: SchedulerDeps = {})
     hostedLinksRepaired: 0,
     blocked: { standardLimit: 0, stopped: 0, paced: 0 },
     disconnected: [],
+    reconnected: [],
     errors: [],
   };
 
   // Connected merchants: real Stripe accounts (never the acct_default
-  // placeholder), with a stored connection mirror, not already disconnected,
-  // and not on the deletion clock.
+  // placeholder), not on the deletion clock, and reachable through EITHER
+  // credential store:
+  //
+  //   • the legacy stripe_connections mirror (web-connect merchants — the
+  //     mirror IS their credential), or
+  //   • a live oauth_tokens row (marketplace installs — the authoritative
+  //     pair since migration 014).
+  //
+  // The mirror used to be required outright, so an empty mirror silently
+  // turned the whole pull into a no-op for every merchant (2026-11-29: 0
+  // merchant(s) every 15 minutes for five days, hosted-link and status
+  // self-heal dead, only webhooks keeping data current). Credentials that
+  // work must never be gated behind a legacy mirror row.
+  //
+  // A merchant marked disconnected is still skipped — EXCEPT one whose live
+  // token was refreshed in the last day. That is the signature of a FALSE
+  // disconnect (a fresh, working pair plus a stale flag): the pass retries it
+  // and clears the flag on a successful pull, so this class of incident heals
+  // itself within one cadence instead of staying dark until someone notices.
   const merchants = db
     .query(
       `SELECT m.id FROM merchants m
        WHERE m.stripe_account_id != 'acct_default'
-         AND m.disconnected = 0
          AND m.deletion_scheduled_at IS NULL
-         AND EXISTS (SELECT 1 FROM stripe_connections sc WHERE sc.merchant_id = m.id)
+         AND (
+           ( m.disconnected = 0
+             AND ( EXISTS (SELECT 1 FROM stripe_connections sc WHERE sc.merchant_id = m.id)
+                OR EXISTS (SELECT 1 FROM oauth_tokens ot WHERE ot.merchant_id = m.id AND ot.livemode = 1) ) )
+           OR
+           ( m.disconnected = 1
+             AND EXISTS (SELECT 1 FROM oauth_tokens ot2
+                         WHERE ot2.merchant_id = m.id AND ot2.livemode = 1
+                           AND ot2.updated_at > datetime('now', '-1 day')) )
+         )
        ORDER BY m.id ASC`
     )
     .all() as { id: number }[];
 
   for (const { id: merchantId } of merchants) {
     result.merchants++;
+    // Read once per merchant: the selection above only admits a disconnected
+    // merchant when its live token is fresh (the false-disconnect signature).
+    const merchantDisconnectedFlag = Number(
+      (db.query("SELECT disconnected FROM merchants WHERE id = ?").get(merchantId) as { disconnected: number } | null)
+        ?.disconnected ?? 0
+    );
     // ── Mode loop (reviewer fix #5) ──
     // Live always; test only when the merchant has a marketplace TEST install.
     // Each iteration is a fully independent pipeline run for that mode: its
@@ -474,7 +509,13 @@ export async function runInvoiceSyncPass(db: Database, deps: SchedulerDeps = {})
       }[]) {
         before.set(row.stripe_invoice_id, row);
       }
-      const sync = await syncInvoices(db, merchantId, { livemode });
+      const sync = await syncInvoices(db, merchantId, {
+        livemode,
+        // Selection only admits a disconnected merchant when its live token was
+        // refreshed in the last day — the false-disconnect signature. Let the
+        // pull through so a real sync can prove the connection is fine.
+        retryDisconnected: merchantDisconnectedFlag === 1,
+      });
       result.invoicesUpserted += sync.inserted || 0;
       if (!sync.synced && sync.reason === "disconnected") continue;
       // Dead token pair (HTTP 401 — platform_api_key_expired): mirror
@@ -508,6 +549,22 @@ export async function runInvoiceSyncPass(db: Database, deps: SchedulerDeps = {})
         // The heal path refreshed the token and the retry still could not pull
         // with it (e.g. a concurrent deauthorize) — nothing to reconcile.
         if (!healedSync.synced) continue;
+      }
+      // A pull that just succeeded is proof the account is connected. If the
+      // merchant is still flagged disconnected, the flag is stale — clear it.
+      // Without this, one false flag is unrecoverable in-process: every pass
+      // skipped disconnected merchants, so the working rolling token on file
+      // was never used again (2026-11-29: the paying merchant sat dark for
+      // five days with a perfectly good token pair).
+      const flag = db
+        .query("SELECT disconnected FROM merchants WHERE id = ?")
+        .get(merchantId) as { disconnected: number } | null;
+      if (flag && Number(flag.disconnected) === 1) {
+        db.run("UPDATE merchants SET disconnected=0 WHERE id=?", [merchantId]);
+        result.reconnected.push(String(merchantId));
+        log(
+          `[scheduler] invoice-sync: merchant ${merchantId} live token verified by a successful pull — cleared a stale disconnected flag`
+        );
       }
       // Funnel: this merchant got a real invoice pull from Stripe (idempotent
       // per merchant — recorded once even though sync runs on a cadence).
@@ -576,7 +633,7 @@ export async function runInvoiceSyncPass(db: Database, deps: SchedulerDeps = {})
       `${result.tasksCreated} task(s) created, ${result.hostedLinksRepaired} hosted link(s) refreshed, ` +
       `${result.blocked.standardLimit} cap-blocked, ` +
       `${result.blocked.stopped} stopped, ${result.blocked.paced} paced, ` +
-      `${result.disconnected.length} disconnected, ${result.errors.length} error(s)`
+      `${result.disconnected.length} disconnected, ${result.reconnected.length} reconnected, ${result.errors.length} error(s)`
   );
   return result;
 }
