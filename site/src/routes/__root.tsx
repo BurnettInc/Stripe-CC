@@ -90,6 +90,36 @@ function RootDocument({ children }: { children: ReactNode }) {
               "(function(){try{var v=localStorage.getItem('cc_vid')||'';var m='marketplace.stripe.com/apps/install/link/';var d='__cc_done__';function st(a,isDemo){var cur=a.getAttribute('href')||'';var u;try{u=new URL(cur)}catch(e){return}var sv=u.searchParams.get('state')||'';var nv;if(isDemo){nv=v?('cc_vid='+v+'&src=demo'):'src=demo'}else{if(!v)return;nv=v}if(sv===nv)return;u.searchParams.set('state',nv);a.setAttribute('href',u.toString())}function fix(){var els=document.querySelectorAll('a[href]');for(var i=0;i<els.length;i++){var a=els[i];if(a[d])continue;var h=a.getAttribute('href')||'';if(h.indexOf(m)<0)continue;var isDemo=h.indexOf('src'+String.fromCharCode(37)+'3Ddemo')>=0||h.indexOf('src=demo')>=0;a[d]=1;st(a,isDemo)}}fix();if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',fix)}else{fix();var o=null;try{o=new MutationObserver(function(){fix()})}catch(e){}if(o){o.observe(document.documentElement,{childList:true,subtree:true});setTimeout(function(){try{o.disconnect()}catch(e){}},5000)}}}catch(e){}})();",
           }}
         />
+        {/* Install-CTA CLICK beacon (owner ask 2026-12-04: 10-25 visits a day
+            and zero installs since 11/12, and no way to tell whether visitors
+            even click the install button). One delegated capture-phase click
+            listener covers EVERY install CTA on every marketing page — the
+            landing hero/pricing/FAQ buttons, the nav, the in-page CTA band and
+            the footer — including any added later, because it matches on the
+            link rather than on a per-button handler. On a click it POSTs
+            {visitor_id, event:"cta_clicked", destination} to /api/track, which
+            records a funnel_events row with merchant_id NULL (no merchant
+            exists until the install completes). visitor_id is the SAME cc_vid
+            the visit beacon uses, so a click joins to that visitor's visits.
+            `destination` is the resolved link normalized to host+path, plus
+            ?src=demo for the demo CTAs, so we can tell which install link was
+            used. The href is read at CLICK time, i.e. after the attribution
+            script above has filled in the CC_VID placeholder. sendBeacon is
+            used so the event survives the navigation away to Stripe. Same skip
+            guard as the visit beacons: no tracking while cc_skip === "1". */}
+        <script
+          dangerouslySetInnerHTML={{
+            __html:
+              `(function(){try{
+                if(localStorage.getItem('cc_skip')==='1')return;
+                var marks=['marketplace.stripe.com/apps/install/link/','/oauth/install'];
+                function isInstall(h){for(var i=0;i<marks.length;i++){if(h.indexOf(marks[i])>=0)return true}return false}
+                function destFor(h){try{var u=new URL(h,location.href);var s=u.searchParams.get('state')||'';var d=u.host+u.pathname;if(s.indexOf('src=demo')>=0||s.indexOf('src%3Ddemo')>=0)d+='?src=demo';return d.slice(0,400)}catch(e){return ''}}
+                function fire(h){try{var v=localStorage.getItem('cc_vid')||'';if(!v)return;var d=destFor(h);if(!d)return;var b=new Blob([JSON.stringify({visitor_id:v,event:'cta_clicked',destination:d})],{type:'application/json'});if(navigator.sendBeacon){navigator.sendBeacon('/api/track',b)}else{var x=new XMLHttpRequest();x.open('POST','/api/track',true);x.send(b)}}catch(e){}}
+                document.addEventListener('click',function(ev){var t=ev.target;while(t&&t.nodeType===1){if(t.tagName==='A'){var h=t.getAttribute('href')||'';if(isInstall(h))fire(h);return}t=t.parentNode}},true);
+              }catch(e){}})();`,
+          }}
+        />
         {/* Verified-visit beacon (admin rework 2b): the head beacon above fires
             BEFORE the page's JS runs, so it can't distinguish a real browser
             from a bot that merely fetched the HTML. This one only fires AFTER

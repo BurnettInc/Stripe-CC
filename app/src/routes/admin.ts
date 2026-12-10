@@ -177,6 +177,17 @@ function funnel(db: Database) {
   const subsCancelled = count("SELECT COUNT(*) AS n FROM subscriptions WHERE status = 'cancelled'");
   const subsPastDue = count("SELECT COUNT(*) AS n FROM subscriptions WHERE status = 'past_due'");
 
+  // INSTALL-CTA CLICKS (owner ask 2026-12-04): how many landing visitors
+  // actually click through to install. Recorded by the site's CTA beacon as
+  // funnel_events rows with event='cta_clicked' and merchant_id NULL (there is
+  // no merchant until the install completes), ts written by SQLite as UTC.
+  const ctaClicksTotal = count("SELECT COUNT(*) AS n FROM funnel_events WHERE event = 'cta_clicked'");
+  const ctaClicks24h = count("SELECT COUNT(*) AS n FROM funnel_events WHERE event = 'cta_clicked' AND ts >= ?", sq24);
+  const ctaClicks7d = count("SELECT COUNT(*) AS n FROM funnel_events WHERE event = 'cta_clicked' AND ts >= ?", sq7d);
+  const ctaClickVisitors = count(
+    "SELECT COUNT(DISTINCT visitor_id) AS n FROM funnel_events WHERE event = 'cta_clicked' AND visitor_id != ''"
+  );
+
   const firstVisit = (db.query("SELECT ts FROM page_visits ORDER BY ts ASC, id ASC LIMIT 1").get() as { ts: string } | null)?.ts ?? null;
   const firstConnect = (db.query("SELECT created_at FROM stripe_connections ORDER BY created_at ASC, id ASC LIMIT 1").get() as { created_at: string } | null)?.created_at ?? null;
   const firstDraft = (db.query(
@@ -201,6 +212,12 @@ function funnel(db: Database) {
     dev_pro: devProCount,
     subs_cancelled: subsCancelled,
     subs_past_due: subsPastDue,
+    cta_clicks: {
+      total: ctaClicksTotal,
+      last_24h: ctaClicks24h,
+      last_7d: ctaClicks7d,
+      visitors: ctaClickVisitors,
+    },
     first_visit_at: firstVisit,
     first_connect_at: firstConnect,
     first_draft_at: firstDraft,
@@ -685,6 +702,28 @@ function visitsByDay(db: Database): { days: number; tz: string; data: Array<{ da
   return { days: 30, tz: "UTC", data };
 }
 /**
+ * Install-CTA clicks per UTC day for the trailing 30 days, oldest first —
+ * the day-by-day answer to "do visitors click through to install at all?".
+ * `count` is clicks (a visitor can click more than once), `visitors` is the
+ * distinct visitor_id count for that day, so one person clicking twice does
+ * not read as two people. Rows come from funnel_events (event cta_clicked,
+ * merchant_id NULL); ts is SQLite UTC "YYYY-MM-DD HH:MM:SS".
+ */
+function ctaClicksByDay(db: Database): { days: number; tz: string; data: Array<{ date: string; count: number; visitors: number }> } {
+  const rows = db.query(
+    "SELECT substr(ts, 1, 10) AS date, COUNT(*) AS count, COUNT(DISTINCT CASE WHEN visitor_id != '' THEN visitor_id END) AS visitors FROM funnel_events WHERE event = 'cta_clicked' GROUP BY date"
+  ).all() as Array<{ date: string; count: number; visitors: number }>;
+  const byDay = new Map(rows.map((r) => [r.date, r]));
+  const todayMs = Date.parse(new Date().toISOString().slice(0, 10) + "T00:00:00.000Z");
+  const data: Array<{ date: string; count: number; visitors: number }> = [];
+  for (let i = 29; i >= 0; i--) {
+    const day = new Date(todayMs - i * 86400000).toISOString().slice(0, 10);
+    const hit = byDay.get(day);
+    data.push({ date: day, count: hit?.count ?? 0, visitors: hit?.visitors ?? 0 });
+  }
+  return { days: 30, tz: "UTC", data };
+}
+/**
  * GET /admin/data — the funnel + merchant + visit + subscription-event data
  * behind the admin page. Token-gated identically to GET /admin.
  */
@@ -707,6 +746,7 @@ export function handleAdminData(db: Database, req: Request): Response {
     visits,
     visits_by_source: visitsBySource(db),
     visits_by_day: visitsByDay(db),
+    cta_clicks_by_day: ctaClicksByDay(db),
     utm_campaigns: utmCampaigns(db),
     visitor_signals: visitorSignals(db),
     subscription_events: subscriptionEvents,

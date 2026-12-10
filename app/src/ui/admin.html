@@ -176,6 +176,23 @@
           <div class="dv-note" id="dailyVisitsNote"></div>
         </div>
         <div class="panel">
+          <h3>Install clicks <span class="muted" id="ctaClicksHint">— last 14 days (UTC)</span></h3>
+          <div class="scroll"><table>
+            <thead><tr><th>Day (UTC)</th><th>Clicks</th><th>Visitors</th></tr></thead>
+            <tbody id="ctaClicks"></tbody>
+          </table></div>
+          <div class="srcnote">
+            Every click on a <b>Connect Stripe</b> / install button anywhere on
+            the marketing site, by day. The click is recorded before any
+            merchant exists (same visitor id as page visits, no merchant), so
+            this answers the question visits alone cannot: do people actually
+            try to install? <b>Clicks</b> counts every click; <b>Visitors</b>
+            counts each person once per day. Zero-click days are listed rather
+            than hidden, and clicking does not guarantee Stripe let them finish
+            installing.
+          </div>
+        </div>
+        <div class="panel">
           <h3>Visits by source</h3>
           <div class="scroll"><table>
             <thead><tr><th>Source</th><th>Where</th><th>Human visits (all)</th><th>Human visits (7d)</th><th>First-touch visitors</th><th>Share</th></tr></thead>
@@ -353,13 +370,16 @@
     function renderFunnel(d){
       var f=d.funnel||{}; var visits=f.visits_human!=null?f.visits_human:(f.visits_total||0);
       var drafts=f.drafts_created_total||0; var paid=((f.paid_active&&f.paid_active.standard)||0)+((f.paid_active&&f.paid_active.pro)||0);
-      var vd=pct(drafts,visits), dp=pct(paid,drafts);
+      var clicks=(f.cta_clicks&&f.cta_clicks.total)||0;
+      var vc=pct(clicks,visits), vd=pct(drafts,visits), dp=pct(paid,drafts);
       document.getElementById("funnelStrip").innerHTML =
         '<div class="step"><span class="n">'+esc(visits)+'</span><span class="l">visits</span></div>'+
+        '<span class="arrow">→</span><div class="step"><span class="n">'+esc(clicks)+'</span><span class="l">install clicks</span></div>'+
+        '<span class="pct">'+(vc==null?"—":vc+"%")+'</span>'+
         '<span class="arrow">→</span><div class="step"><span class="n">'+esc(drafts)+'</span><span class="l">drafts</span></div>'+
+        '<span class="pct">'+(vd==null?"—":vd+"%")+'</span>'+
         '<span class="arrow">→</span><div class="step"><span class="n">'+esc(paid)+'</span><span class="l">paid</span></div>'+
-        '<span class="pct">'+(vd==null?"—":vd+"%")+"</span>"+
-        '<span class="pct">'+(dp==null?"—":dp+"%")+"</span>"+
+        '<span class="pct">'+(dp==null?"—":dp+"%")+'</span>'+
         '<span class="muted" style="font-size:11px;">'+esc(f.visits_total!=null?("("+f.visits_total+" raw requests)"):"")+'</span>';
       // Lifecycle funnel: visits → oauth started → completed → synced → draft → sent → reply → paid
       var body=document.getElementById("funnelNote");
@@ -481,6 +501,23 @@
     document.getElementById("dvToggle14").addEventListener("click",function(){dvDays=14;renderDailyVisits();});
     document.getElementById("dvToggle30").addEventListener("click",function(){dvDays=30;renderDailyVisits();});
 
+    // INSTALL CLICKS by day (owner ask 2026-12-04). Last 14 UTC days, newest
+    // first, zero days included — the owner's question is "do visitors click
+    // through to install at all, and on which days", so an empty day must be
+    // visible as an empty day rather than omitted.
+    function renderCtaClicks(d){
+      var tb=document.getElementById("ctaClicks");
+      var all=(d.cta_clicks_by_day&&d.cta_clicks_by_day.data)||[];
+      var slice=all.slice(-14).reverse();
+      var tot=slice.reduce(function(a,b){return a+(b.count||0);},0);
+      var vis=tot?slice.reduce(function(a,b){return a+(b.visitors||0);},0):0;
+      document.getElementById("ctaClicksHint").textContent="— last 14 days (UTC) · "+tot+" click"+(tot===1?"":"s")+" from "+vis+" visitor-day"+(vis===1?"":"s");
+      if(!slice.length){ tb.innerHTML='<tr><td colspan="3" class="empty">No click data yet</td></tr>'; return; }
+      tb.innerHTML=slice.map(function(r){
+        return '<tr><td class="bucket">'+esc(r.date)+'</td><td>'+(r.count?esc(r.count):'<span class="muted">0</span>')+'</td><td>'+(r.visitors?esc(r.visitors):'<span class="muted">0</span>')+'</td></tr>';
+      }).join("");
+    }
+
     // ── Merchants + Trials (free-trial badge) ──
     // in_trial / trial_days_left / trial_expires_at come from the backend's
     // shared db.ts helper (freeTrialDaysRemaining) — the same one the daily
@@ -558,6 +595,7 @@
         recentAll=(d.visits)||[]; recentConv=(d.conversions)||{}; renderRecent();
         dvAll=(d.visits_by_day&&d.visits_by_day.data)||[];
         renderDailyVisits();
+        renderCtaClicks(d);
         merchantsAll=(d.merchants)||[]; renderMerchants(); renderTrials();
         // Trials sits directly above Funnel; render it before the panels below
         // so the section is never visible-but-empty.
