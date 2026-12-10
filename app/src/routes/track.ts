@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { recordPageVisit, markPageVisitVerified } from "../db";
+import { recordCtaClick } from "../funnel";
 import { maskIp } from "../visitor-signals";
 /**
  * POST /api/track (also /track — the dev site proxy strips the /api prefix
@@ -8,6 +9,11 @@ import { maskIp } from "../visitor-signals";
  *
  * Payload (JSON, all optional except visitor_id + page):
  *   { visitor_id, page, referrer?, utm_source?, utm_medium?, utm_campaign?, utm_content?, ts?, ua? }
+ *
+ * Also accepts an install-CTA click beacon (owner ask 2026-12-04):
+ *   { visitor_id, event: "cta_clicked", destination }
+ * — same visitor_id as the visit beacon; it records a funnel_events row with
+ * merchant_id NULL (pre-install) instead of a page visit. See recordCtaClick.
  *
  * Privacy-by-default (owner approved 2026-08-26 — own-site, first-party,
  * token-gated, internal-only analytics; never touches merchant data or the
@@ -62,10 +68,26 @@ export async function handleTrack(db: Database, req: Request): Promise<Response>
     return new Response(JSON.stringify({ error: "Invalid JSON body" }), { status: 400, headers });
   }
   const visitorId = typeof body.visitor_id === "string" ? body.visitor_id.trim() : "";
-  const page = typeof body.page === "string" ? body.page.trim() : "";
   if (!visitorId || visitorId.length > 128) {
     return new Response(JSON.stringify({ error: "visitor_id (string) is required" }), { status: 400, headers });
   }
+  // CTA CLICK beacon (owner ask 2026-12-04): the marketing site fires one of
+  // these when a visitor clicks any install / "Connect Stripe" CTA, BEFORE any
+  // merchant exists. It is NOT a page visit, so it writes a funnel_events row
+  // with merchant_id NULL instead of a page_visits row. `destination` is the
+  // resolved install link the visitor was sent to (host+path, ?src=demo for
+  // the demo CTAs) — it answers "which CTA did they click", while visitor_id
+  // is the SAME cc_vid the visit beacon uses, so clicks join to visits.
+  const event = typeof body.event === "string" ? body.event.trim() : "";
+  if (event === "cta_clicked") {
+    const destination = typeof body.destination === "string" ? body.destination.trim().slice(0, 512) : "";
+    if (!destination) {
+      return new Response(JSON.stringify({ error: "destination (string) is required for cta_clicked" }), { status: 400, headers });
+    }
+    recordCtaClick(db, visitorId, destination);
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
+  }
+  const page = typeof body.page === "string" ? body.page.trim() : "";
   if (!page || page.length > 512) {
     return new Response(JSON.stringify({ error: "page (string) is required" }), { status: 400, headers });
   }

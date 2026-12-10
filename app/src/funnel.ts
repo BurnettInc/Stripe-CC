@@ -32,6 +32,36 @@ export type FunnelEvent =
   | "paid";
 
 /**
+ * Record a landing CTA click (`cta_clicked`) — a visitor clicked an install /
+ * "Connect Stripe" button on the marketing site. This happens BEFORE any
+ * merchant exists, so merchant_id is NULL (migration 037 made it nullable and
+ * added `destination`). Rows are deliberately NOT deduplicated: the point is
+ * to count clicks, so every click is its own row and the unique
+ * (merchant_id, event) index places no limit on NULL merchant rows.
+ *
+ * `destination` is the resolved install link the visitor was sent to,
+ * normalized by the beacon to host+path (plus ?src=demo for the demo CTAs).
+ *
+ * Never throws into the request path — telemetry must not break tracking.
+ */
+export function recordCtaClick(
+  db: Database,
+  visitorId: string,
+  destination: string,
+): void {
+  try {
+    db.run(
+      "INSERT INTO funnel_events (merchant_id, event, visitor_id, destination) VALUES (NULL, 'cta_clicked', ?, ?)",
+      [visitorId, destination],
+    );
+  } catch (err: unknown) {
+    console.error(
+      `[funnel] recordCtaClick(${visitorId}, ${destination}) failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+/**
  * Record a funnel event for a merchant. Safe to call anywhere a merchant is
  * known — idempotent per (merchant_id, event). Never throws into a caller's
  * hot path: any DB error is swallowed and logged, because funnel telemetry
